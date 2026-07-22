@@ -13,6 +13,7 @@ The git repository root is this theme directory (`wp-content/themes/webhook`) in
 There is no build, lint, or test tooling — plain PHP executed by WordPress.
 
 - Syntax-check a file: `php -l functions.php`
+- Live end-to-end test (fires signed synthetic Freemius events at the endpoint, verifies contact state in the real Brevo account): `php tests/lifecycle-test.php --email=<test address> [--cleanup]` — CLI-only; auto-reads config by bootstrapping the surrounding WP install.
 - The endpoint is `POST /wp-json/puredevs/v1/freemius?token=…` (needs pretty permalinks). It rejects anything without the URL token **and** a valid `X-Signature` HMAC-SHA256 of the raw body keyed with the Freemius product secret.
 - Recent raw payloads are kept for inspection in the `pd_fsw_recent_payloads` option (last 20, non-autoloaded). Use these to confirm real Freemius field names — the payload extractors are best-effort across payload shapes and expect verification against live traffic.
 - Debug logging goes to the PHP error log with prefix `[pd-fs-webhook]`, only when `WP_DEBUG` is on.

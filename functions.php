@@ -368,14 +368,20 @@ function pd_fsw_first_date( array $objects, array $fields ) {
  * install.trial.* event carries the dates there, with no license object at all.
  *
  * Read from the payload only — never derived from an assumed 14/30-day trial length.
- * `trial_starts` outranks `created`: on an install object `created` is the install date.
+ * Real install.trial.started payloads (see pd_fsw_recent_payloads) carry trial_ends but no
+ * trial_starts; the event envelope's own `created` IS the trial start there. Never fall back
+ * to install.created — that is the install date, days earlier on a free→trial upgrade.
  *
  * @return array{0:string,1:string} [start, end], either may be ''.
  */
 function pd_fsw_trial_dates( array $event ) {
 	$objects = array( pd_fsw_obj( $event, 'license' ), pd_fsw_obj( $event, 'install' ) );
+	$start   = pd_fsw_first_date( $objects, array( 'trial_starts' ) );
+	if ( '' === $start && ! empty( $event['created'] ) ) {
+		$start = pd_fsw_date( $event['created'] );
+	}
 	return array(
-		pd_fsw_first_date( $objects, array( 'trial_starts', 'created', 'activated' ) ),
+		$start,
 		pd_fsw_first_date( $objects, array( 'trial_ends', 'expiration' ) ),
 	);
 }
@@ -442,7 +448,9 @@ function pd_fsw_route_event( $type, $email, array $event ) {
 	$install_type = pd_fsw_types( 'PD_FS_INSTALL_EVENTS', 'install.installed' );
 	$uninstall    = pd_fsw_types( 'PD_FS_UNINSTALL_EVENTS', 'install.uninstalled,install.deactivated' );
 	$trial_types  = pd_fsw_types( 'PD_FS_TRIAL_EVENT_TYPE', 'install.trial.started,license.created,subscription.created' );
-	$paid_types   = pd_fsw_types( 'PD_FS_PAID_EVENT_TYPES', 'subscription.created,payment.created' );
+	// license.created without a trial flag covers dashboard-issued/gifted licenses, which fire no
+	// payment event; for a normal purchase the extra sync is idempotent (same end state).
+	$paid_types   = pd_fsw_types( 'PD_FS_PAID_EVENT_TYPES', 'subscription.created,payment.created,license.created' );
 	// install.trial.cancelled belongs here, not with $cancelled: both end at PLAN=free, but the
 	// cancel branch also strips Pro — wrong for someone who was only ever on a trial.
 	$expired      = pd_fsw_types( 'PD_FS_TRIAL_EXPIRED_EVENTS', 'install.trial.expired,install.trial.cancelled,license.expired' );
@@ -509,13 +517,14 @@ function pd_fsw_route_event( $type, $email, array $event ) {
 		return 'processed';
 	}
 
-	// --- Trial extended → refresh the dates only. The A2 automation's waits are date-driven, so a
+	// --- Trial extended → refresh TRIAL_END only. The A2 automation's waits are date-driven, so a
 	//     stale TRIAL_END would fire the "your trial ends tomorrow" mail on the wrong day.
-	//     Update-only and list-neutral: they are already on Trial, and this alone never justifies
-	//     storing someone we don't have.
+	//     TRIAL_START is deliberately untouched: an extension event's timestamp is not the trial
+	//     start, and pd_fsw_sync() drops what we don't send. Update-only and list-neutral: they
+	//     are already on Trial, and this alone never justifies storing someone we don't have.
 	if ( in_array( $type, $extended, true ) ) {
-		list( $trial_start, $trial_end ) = pd_fsw_trial_dates( $event );
-		$done = pd_fsw_sync( $email, array( 'TRIAL_START' => $trial_start, 'TRIAL_END' => $trial_end ), array(), array(), false );
+		list( , $trial_end ) = pd_fsw_trial_dates( $event );
+		$done = pd_fsw_sync( $email, array( 'TRIAL_END' => $trial_end ), array(), array(), false );
 		return $done ? 'processed' : 'skipped';
 	}
 
@@ -528,7 +537,11 @@ function pd_fsw_route_event( $type, $email, array $event ) {
 		}
 		$known_optin = $optin ? $optin : pd_fsw_contact_attr( $contact, 'MARKETING_OPTIN' );
 		$add         = ( 'yes' === $known_optin ) ? array( pd_fsw_list( 'free' ) ) : array();
-		$remove      = in_array( $type, $cancelled, true )
+		// Strip Pro on cancel/refund, and also when a NON-trial license lapses (license.expired
+		// without a trial flag = a paid annual running out — churn, so off the Customers list).
+		// A trial-flagged expiry leaves Pro alone: an existing Pro customer whose separate trial
+		// ends must keep their membership.
+		$remove      = ( in_array( $type, $cancelled, true ) || ! $is_trial )
 			? array( pd_fsw_list( 'pro' ), pd_fsw_list( 'trial' ) )
 			: array( pd_fsw_list( 'trial' ) );
 		pd_fsw_sync( $email, array( 'PLAN' => 'free', 'MARKETING_OPTIN' => $optin ), $add, $remove, false, $contact );
