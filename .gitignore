@@ -1,4 +1,12 @@
-.claude
-docs
+# Claude Code — only local settings are private; shared config may be committed
+.claude/settings.local.json
+
+# Internal working notes
+docs/
+
+# Stock Astra screenshot
 *.jpg
-*.css
+
+# OS / editor noise
+.DS_Store
+*.log
