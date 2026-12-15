@@ -1,7 +1,7 @@
 <?php
 /**
  * Plugin Name: Brevo + Freemius Webhook Settings
- * Description: Adds Settings → Brevo & Freemius: the Brevo API key, the five lifecycle list IDs, and the Freemius webhook token/secret. Portable — drop it into any WordPress site.
+ * Description: Adds Settings → Brevo & Freemius: the Brevo API key, the lifecycle list IDs, and the Freemius webhook token and each product's secret. Portable — drop it into any WordPress site.
  * Version:     1.0.0
  * Author:      PureDevs
  * License:     GPL-2.0-or-later
@@ -62,7 +62,7 @@ function pdbf_fields() {
 		),
 		'pd_brevo_list_id'         => array(
 			'section'  => 'pdbf_brevo',
-			'label'    => __( 'List ID — 1. Leads (lead magnet)', 'brevo-freemius-settings' ),
+			'label'    => __( 'List ID — Leads (lead magnet)', 'brevo-freemius-settings' ),
 			'type'     => 'number',
 			'sanitize' => 'absint',
 			'desc'     => __( 'Website PDF / newsletter signups.', 'brevo-freemius-settings' ),
@@ -70,7 +70,7 @@ function pdbf_fields() {
 		),
 		'pd_brevo_list_free'       => array(
 			'section'  => 'pdbf_brevo',
-			'label'    => __( 'List ID — 2. Free — Opted In', 'brevo-freemius-settings' ),
+			'label'    => __( 'List ID — Free — Opted In', 'brevo-freemius-settings' ),
 			'type'     => 'number',
 			'sanitize' => 'absint',
 			'desc'     => __( 'Free users who consented. Triggers the Welcome automation.', 'brevo-freemius-settings' ),
@@ -78,7 +78,7 @@ function pdbf_fields() {
 		),
 		'pd_brevo_list_trial'      => array(
 			'section'  => 'pdbf_brevo',
-			'label'    => __( 'List ID — 3. Trial — Active', 'brevo-freemius-settings' ),
+			'label'    => __( 'List ID — Trial — Active (Customer History)', 'brevo-freemius-settings' ),
 			'type'     => 'number',
 			'sanitize' => 'absint',
 			'desc'     => __( 'Anyone on a Pro trial. Triggers the trial sequence.', 'brevo-freemius-settings' ),
@@ -86,19 +86,35 @@ function pdbf_fields() {
 		),
 		'pd_brevo_list_pro'        => array(
 			'section'  => 'pdbf_brevo',
-			'label'    => __( 'List ID — 4. Customers — Pro', 'brevo-freemius-settings' ),
+			'label'    => __( 'List ID — Customers — Pro (Customer History)', 'brevo-freemius-settings' ),
 			'type'     => 'number',
 			'sanitize' => 'absint',
 			'desc'     => __( 'Paying and lifetime licences.', 'brevo-freemius-settings' ),
 			'constant' => 'PD_BREVO_LIST_PRO',
 		),
-		'pd_brevo_list_suppressed' => array(
+		'pd_brevo_list_trial_wb'   => array(
 			'section'  => 'pdbf_brevo',
-			'label'    => __( 'List ID — 5. Suppressed (optional)', 'brevo-freemius-settings' ),
+			'label'    => __( 'List ID — Trial — Win-Back', 'brevo-freemius-settings' ),
 			'type'     => 'number',
 			'sanitize' => 'absint',
-			'desc'     => __( 'Uninstalled / do-not-contact. Leave blank to disable this list.', 'brevo-freemius-settings' ),
-			'constant' => 'PD_BREVO_LIST_SUPPRESSED',
+			'desc'     => __( 'Anyone on a Win-Back trial. Triggers the Win-Back trial track.', 'brevo-freemius-settings' ),
+			'constant' => 'PD_BREVO_LIST_TRIAL_WB',
+		),
+		'pd_brevo_list_pro_wb'     => array(
+			'section'  => 'pdbf_brevo',
+			'label'    => __( 'List ID — Customers — Win-Back', 'brevo-freemius-settings' ),
+			'type'     => 'number',
+			'sanitize' => 'absint',
+			'desc'     => __( 'Paying Win-Back licences.', 'brevo-freemius-settings' ),
+			'constant' => 'PD_BREVO_LIST_PRO_WB',
+		),
+		'pd_brevo_list_uninstalled' => array(
+			'section'  => 'pdbf_brevo',
+			'label'    => __( 'List ID — Uninstalled', 'brevo-freemius-settings' ),
+			'type'     => 'number',
+			'sanitize' => 'absint',
+			'desc'     => __( 'Either plugin uninstalled. Every automation exits on it.', 'brevo-freemius-settings' ),
+			'constant' => 'PD_BREVO_LIST_UNINSTALLED',
 		),
 		'pd_fs_url_token'          => array(
 			'section'  => 'pdbf_freemius',
@@ -110,11 +126,19 @@ function pdbf_fields() {
 		),
 		'pd_fs_secret_key'         => array(
 			'section'  => 'pdbf_freemius',
-			'label'    => __( 'Freemius product secret key', 'brevo-freemius-settings' ),
+			'label'    => __( 'Secret key — Customer History (7511)', 'brevo-freemius-settings' ),
 			'type'     => 'password',
 			'sanitize' => 'sanitize_text_field',
-			'desc'     => __( 'Freemius → your product → Settings → Secret Key. Used to verify the X-Signature HMAC on every incoming event.', 'brevo-freemius-settings' ),
+			'desc'     => __( 'Freemius → Customer History → Settings → Secret Key. Verifies the X-Signature HMAC on this product\'s events.', 'brevo-freemius-settings' ),
 			'constant' => 'PD_FS_SECRET_KEY',
+		),
+		'pd_fs_secret_key_wb'      => array(
+			'section'  => 'pdbf_freemius',
+			'label'    => __( 'Secret key — Win-Back (45267)', 'brevo-freemius-settings' ),
+			'type'     => 'password',
+			'sanitize' => 'sanitize_text_field',
+			'desc'     => __( 'Freemius → Win-Back → Settings → Secret Key. Each product signs its events with its own key.', 'brevo-freemius-settings' ),
+			'constant' => 'PD_FS_SECRET_KEY_WB',
 		),
 	);
 }
@@ -192,7 +216,7 @@ function pdbf_section_brevo() {
 
 /** Intro copy for the Freemius section. */
 function pdbf_section_freemius() {
-	echo '<p>' . esc_html__( 'These two values authenticate incoming Freemius events. Both must match what is configured in the Freemius dashboard.', 'brevo-freemius-settings' ) . '</p>';
+	echo '<p>' . esc_html__( 'These values authenticate incoming Freemius events: one URL token for the endpoint, and one secret key per product. Each must match the Freemius dashboard.', 'brevo-freemius-settings' ) . '</p>';
 }
 
 /** Render one input. */
@@ -256,13 +280,13 @@ function pdbf_render_page() {
 		<h1><?php echo esc_html__( 'Brevo &amp; Freemius', 'brevo-freemius-settings' ); ?></h1>
 
 		<h2><?php echo esc_html__( 'Webhook endpoint', 'brevo-freemius-settings' ); ?></h2>
-		<p><?php echo esc_html__( 'Register this URL in the Freemius dashboard (Settings → Webhooks):', 'brevo-freemius-settings' ); ?></p>
+		<p><?php echo esc_html__( 'Register this URL in the Freemius dashboard, under Webhooks, for each product (Customer History and Win-Back):', 'brevo-freemius-settings' ); ?></p>
 		<p>
 			<input type="text" readonly="readonly" class="large-text code" onfocus="this.select()"
 				value="<?php echo esc_attr( $webhook_url ); ?>" />
 		</p>
 		<p class="description">
-			<?php echo esc_html__( 'Requires pretty permalinks (Settings → Permalinks — anything but "Plain") and a reachable public URL. It only responds once the token and secret key below are set.', 'brevo-freemius-settings' ); ?>
+			<?php echo esc_html__( 'Requires pretty permalinks (Settings → Permalinks — anything but "Plain") and a reachable public URL. It only responds once the token and the product secret keys below are set.', 'brevo-freemius-settings' ); ?>
 		</p>
 
 		<form action="options.php" method="post">

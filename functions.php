@@ -48,23 +48,95 @@ function pd_fsw_cfg( $const, $option_fallback = null, $default = '' ) {
 }
 
 /**
- * Brevo list ID by role. Customizer → PureDevs Settings → Integrations, overridable by constant.
+ * Brevo list ID by role. Settings → Brevo & Freemius, overridable by constant.
  *
- * @param string $role leads|free|trial|pro|suppressed
+ * free, trial and pro are Customer History's lists; trial_wb and pro_wb are Win-Back's;
+ * uninstalled is shared (every Brevo track exits on it).
+ *
+ * @param string $role leads|free|trial|pro|trial_wb|pro_wb|uninstalled
  * @return int 0 when unconfigured (callers skip rather than error).
  */
 function pd_fsw_list( $role ) {
 	$map = array(
-		'leads'      => array( 'PD_BREVO_LIST_LEADS', 'pd_brevo_list_id' ),
-		'free'       => array( 'PD_BREVO_LIST_FREE', 'pd_brevo_list_free' ),
-		'trial'      => array( 'PD_BREVO_LIST_TRIAL', 'pd_brevo_list_trial' ),
-		'pro'        => array( 'PD_BREVO_LIST_PRO', 'pd_brevo_list_pro' ),
-		'suppressed' => array( 'PD_BREVO_LIST_SUPPRESSED', 'pd_brevo_list_suppressed' ),
+		'leads'       => array( 'PD_BREVO_LIST_LEADS', 'pd_brevo_list_id' ),
+		'free'        => array( 'PD_BREVO_LIST_FREE', 'pd_brevo_list_free' ),
+		'trial'       => array( 'PD_BREVO_LIST_TRIAL', 'pd_brevo_list_trial' ),
+		'pro'         => array( 'PD_BREVO_LIST_PRO', 'pd_brevo_list_pro' ),
+		'trial_wb'    => array( 'PD_BREVO_LIST_TRIAL_WB', 'pd_brevo_list_trial_wb' ),
+		'pro_wb'      => array( 'PD_BREVO_LIST_PRO_WB', 'pd_brevo_list_pro_wb' ),
+		'uninstalled' => array( 'PD_BREVO_LIST_UNINSTALLED', 'pd_brevo_list_uninstalled' ),
 	);
 	if ( ! isset( $map[ $role ] ) ) {
 		return 0;
 	}
 	return (int) pd_fsw_cfg( $map[ $role ][0], $map[ $role ][1], 0 );
+}
+
+/**
+ * The Freemius products this endpoint accepts. Each one signs its events with its own secret key.
+ *
+ * 'ch' = Customer History (Pro), 'wb' = Win-Back. The key is what the webhook writes to Brevo's
+ * PRODUCT attribute.
+ *
+ * @return array<string,array{id:string,secret:string}>
+ */
+function pd_fsw_products() {
+	return array(
+		'ch' => array(
+			'id'     => (string) pd_fsw_cfg( 'PD_FS_PRODUCT_ID_CH', null, '7511' ),
+			'secret' => (string) pd_fsw_cfg( 'PD_FS_SECRET_KEY', 'pd_fs_secret_key' ),
+		),
+		'wb' => array(
+			'id'     => (string) pd_fsw_cfg( 'PD_FS_PRODUCT_ID_WB', null, '45267' ),
+			'secret' => (string) pd_fsw_cfg( 'PD_FS_SECRET_KEY_WB', 'pd_fs_secret_key_wb' ),
+		),
+	);
+}
+
+/**
+ * Which product sent this body: the one named by the envelope's plugin_id, checked against THAT
+ * product's secret only, so a body signed with one product's key can never pass as the other's.
+ * A body without plugin_id (never seen from Freemius) is tried against every configured secret.
+ *
+ * @param string $raw       Exact raw request body.
+ * @param string $signature X-Signature header.
+ * @return string|WP_Error Product key ('ch' | 'wb'), or the error to answer with.
+ */
+function pd_fsw_verify_product( $raw, $signature ) {
+	$products  = pd_fsw_products();
+	$event     = json_decode( (string) $raw, true );
+	$plugin_id = ( is_array( $event ) && isset( $event['plugin_id'] ) ) ? (string) $event['plugin_id'] : '';
+
+	if ( '' !== $plugin_id ) {
+		$named = array();
+		foreach ( $products as $key => $product ) {
+			if ( $product['id'] === $plugin_id ) {
+				$named[ $key ] = $product;
+			}
+		}
+		if ( ! $named ) {
+			return new WP_Error( 'pd_fsw_unknown_product', 'unknown product', array( 'status' => 401 ) );
+		}
+		$products = $named;
+	}
+
+	$candidates = array_filter(
+		$products,
+		function ( $product ) {
+			return '' !== $product['secret'];
+		}
+	);
+	if ( ! $candidates ) {
+		// A known product whose secret is not set yet: 500, so Freemius retries once it is.
+		return new WP_Error( 'pd_fsw_no_secret', 'not configured', array( 'status' => 500 ) );
+	}
+
+	foreach ( $candidates as $key => $product ) {
+		if ( hash_equals( hash_hmac( 'sha256', (string) $raw, $product['secret'] ), (string) $signature ) ) {
+			return $key;
+		}
+	}
+	return new WP_Error( 'pd_fsw_bad_signature', 'invalid signature', array( 'status' => 401 ) );
 }
 
 /** Fully-qualified name of the idempotency / event-log table. */
@@ -205,16 +277,66 @@ function pd_fsw_get_contact( $email ) {
 	return is_array( $data ) ? $data : null;
 }
 
-/** Value of one attribute on a fetched contact, or '' when absent. */
+/**
+ * Value of one attribute on a fetched contact, or '' when absent.
+ *
+ * Brevo returns a category attribute (PLAN, INSTALL_STATUS, MARKETING_OPTIN, SOURCE) as its
+ * numeric option value, not the label written — so it is mapped back to the label here, or a
+ * check such as "PLAN is trial" never matches.
+ */
 function pd_fsw_contact_attr( $contact, $key ) {
 	if ( ! is_array( $contact ) || empty( $contact['attributes'][ $key ] ) ) {
 		return '';
 	}
-	return (string) $contact['attributes'][ $key ];
+	$value = (string) $contact['attributes'][ $key ];
+	if ( is_numeric( $value ) ) {
+		$labels = pd_fsw_category_labels( $key );
+		if ( isset( $labels[ (int) $value ] ) ) {
+			return $labels[ (int) $value ];
+		}
+	}
+	return $value;
 }
 
 /**
- * The one state-sync primitive: write attributes, join lists, leave lists.
+ * Brevo's category options for one attribute: option value => label. Read once from
+ * GET /contacts/attributes and kept for 12 hours.
+ *
+ * @return array<int,string>
+ * @throws RuntimeException When Brevo cannot be read (→ 500 → Freemius retries).
+ */
+function pd_fsw_category_labels( $key ) {
+	$map = get_transient( 'pd_fsw_category_labels' );
+	if ( ! is_array( $map ) ) {
+		$res = pd_fsw_brevo( 'GET', '/contacts/attributes' );
+		if ( 200 !== $res['code'] ) {
+			throw new RuntimeException( "Brevo attribute definitions failed ({$res['code']}): {$res['body']}" );
+		}
+		$data = json_decode( $res['body'], true );
+		$map  = array();
+		foreach ( ( is_array( $data ) && isset( $data['attributes'] ) ) ? $data['attributes'] : array() as $attr ) {
+			if ( empty( $attr['name'] ) || empty( $attr['enumeration'] ) || ! is_array( $attr['enumeration'] ) ) {
+				continue;
+			}
+			foreach ( $attr['enumeration'] as $option ) {
+				if ( isset( $option['value'], $option['label'] ) ) {
+					$map[ strtoupper( $attr['name'] ) ][ (int) $option['value'] ] = (string) $option['label'];
+				}
+			}
+		}
+		set_transient( 'pd_fsw_category_labels', $map, 12 * HOUR_IN_SECONDS );
+	}
+	$key = strtoupper( (string) $key );
+	return isset( $map[ $key ] ) ? $map[ $key ] : array();
+}
+
+/**
+ * The one state-sync primitive: write attributes, join lists.
+ *
+ * ADD-ONLY (guide C4, Lifecycle Emails v2 "How Brevo picks the track"): the webhook never takes a
+ * contact off a list. Brevo's automations do all removing, branching and exiting, and their exit
+ * guards rely on a contact staying on every list it has joined. There is deliberately no "leave
+ * lists" parameter.
  *
  * Creation is the caller's decision (Setup v1 §4: only sync a contact once MARKETING_OPTIN=yes,
  * or the plan becomes trial or pro) — pass $may_create=false to make this update-only.
@@ -223,13 +345,12 @@ function pd_fsw_contact_attr( $contact, $key ) {
  * @param array  $attributes   Brevo attribute => value. Empty values are dropped, so a missing
  *                             payload field never overwrites good data with a blank.
  * @param array  $add_lists    List IDs to join (0/empty entries skipped).
- * @param array  $remove_lists List IDs to leave (0/empty entries skipped).
  * @param bool   $may_create   False → skip entirely when the contact does not exist yet.
  * @param array|null|false $contact Already-fetched contact, to save a lookup. false = not fetched.
  * @return bool True when something was written.
  * @throws RuntimeException On a Brevo failure.
  */
-function pd_fsw_sync( $email, array $attributes, array $add_lists = array(), array $remove_lists = array(), $may_create = false, $contact = false ) {
+function pd_fsw_sync( $email, array $attributes, array $add_lists = array(), $may_create = false, $contact = false ) {
 	if ( ! $may_create ) {
 		if ( false === $contact ) {
 			$contact = pd_fsw_get_contact( $email );
@@ -246,10 +367,7 @@ function pd_fsw_sync( $email, array $attributes, array $add_lists = array(), arr
 			return '' !== $v && null !== $v;
 		}
 	);
-	$add_lists    = array_values( array_filter( array_map( 'intval', $add_lists ) ) );
-	$remove_lists = array_values( array_filter( array_map( 'intval', $remove_lists ) ) );
-	// Never remove and add the same list in one call — the add wins.
-	$remove_lists = array_values( array_diff( $remove_lists, $add_lists ) );
+	$add_lists = array_values( array_unique( array_filter( array_map( 'intval', $add_lists ) ) ) );
 
 	if ( $attributes || $add_lists ) {
 		$body = array(
@@ -265,14 +383,6 @@ function pd_fsw_sync( $email, array $attributes, array $add_lists = array(), arr
 		$res = pd_fsw_brevo( 'POST', '/contacts', $body );
 		if ( ! in_array( $res['code'], array( 200, 201, 204 ), true ) ) {
 			throw new RuntimeException( "Brevo upsert failed ({$res['code']}): {$res['body']}" );
-		}
-	}
-
-	foreach ( $remove_lists as $list_id ) {
-		$res = pd_fsw_brevo( 'POST', "/contacts/lists/$list_id/contacts/remove", array( 'emails' => array( $email ) ) );
-		// 4xx here just means "already off that list" — only a server error is worth a retry.
-		if ( $res['code'] >= 500 ) {
-			throw new RuntimeException( "Brevo remove from list $list_id failed ({$res['code']}): {$res['body']}" );
 		}
 	}
 
@@ -371,11 +481,14 @@ function pd_fsw_first_date( array $objects, array $fields ) {
  * Real install.trial.started payloads (see pd_fsw_recent_payloads) carry trial_ends but no
  * trial_starts; the event envelope's own `created` IS the trial start there. Never fall back
  * to install.created — that is the install date, days earlier on a free→trial upgrade.
+ * The envelope's `data` is read last: a website trial (user.trial.started) has no install yet,
+ * and its exact shape is to be confirmed against the first real one.
  *
  * @return array{0:string,1:string} [start, end], either may be ''.
  */
 function pd_fsw_trial_dates( array $event ) {
-	$objects = array( pd_fsw_obj( $event, 'license' ), pd_fsw_obj( $event, 'install' ) );
+	$data    = ( isset( $event['data'] ) && is_array( $event['data'] ) ) ? $event['data'] : array();
+	$objects = array( pd_fsw_obj( $event, 'license' ), pd_fsw_obj( $event, 'install' ), $data );
 	$start   = pd_fsw_first_date( $objects, array( 'trial_starts' ) );
 	if ( '' === $start && ! empty( $event['created'] ) ) {
 		$start = pd_fsw_date( $event['created'] );
@@ -390,11 +503,12 @@ function pd_fsw_trial_dates( array $event ) {
  * Detect whether an event is about a trial.
  *
  * @param array  $event Decoded envelope.
- * @param string $type  Event type. For install.trial.* the name IS the authority — no payload
- *                      sniffing needed, and none is reliable (those carry no license object).
+ * @param string $type  Event type. For install.trial.* and user.trial.* the name IS the
+ *                      authority — no payload sniffing needed, and none is reliable (those carry
+ *                      no license object).
  */
 function pd_fsw_is_trial( array $event, $type = '' ) {
-	if ( 0 === strpos( (string) $type, 'install.trial.' ) ) {
+	if ( false !== strpos( (string) $type, '.trial.' ) ) {
 		return true;
 	}
 	foreach ( array( 'license', 'install' ) as $key ) {
@@ -423,36 +537,96 @@ function pd_fsw_source_attr( $contact ) {
 	return ( null === $contact ) ? array( 'SOURCE' => 'freemius' ) : array();
 }
 
+/**
+ * TRIAL_SOURCE (guide C4): 'web' for a trial started on the website (user.trial.*), 'plugin' for
+ * one started in wp-admin (install.trial.*), '' (not written) when the event name does not say.
+ */
+function pd_fsw_trial_source( $type ) {
+	if ( 0 === strpos( (string) $type, 'user.trial.' ) ) {
+		return 'web';
+	}
+	if ( 0 === strpos( (string) $type, 'install.trial.' ) ) {
+		return 'plugin';
+	}
+	return '';
+}
+
+/**
+ * FIRSTNAME from the Freemius user, only when the contact has none yet — the emails greet by it
+ * ("Hi there" without it), and a name someone typed elsewhere is never replaced.
+ *
+ * @param array|null $contact Result of pd_fsw_get_contact().
+ */
+function pd_fsw_first_name_attr( $contact, array $event ) {
+	if ( '' !== pd_fsw_contact_attr( $contact, 'FIRSTNAME' ) ) {
+		return array();
+	}
+	$user = pd_fsw_obj( $event, 'user' );
+	return empty( $user['first'] ) ? array() : array( 'FIRSTNAME' => sanitize_text_field( (string) $user['first'] ) );
+}
+
+/**
+ * PRODUCT ('ch' | 'wb'), written whenever the webhook may add a contact. 'wb' is never
+ * overwritten by 'ch': Win-Back needs Customer History Pro, so a Win-Back store has both, and it
+ * came for Win-Back (its track B replaces C).
+ *
+ * @param array|null $contact Result of pd_fsw_get_contact().
+ */
+function pd_fsw_product_attr( $contact, $product ) {
+	if ( 'ch' === $product && 'wb' === pd_fsw_contact_attr( $contact, 'PRODUCT' ) ) {
+		return array();
+	}
+	return array( 'PRODUCT' => $product );
+}
+
 /** Comma-separated config value → array of trimmed event names. */
 function pd_fsw_types( $const, $default ) {
 	return array_filter( array_map( 'trim', explode( ',', (string) pd_fsw_cfg( $const, null, $default ) ) ) );
 }
 
 /* -------------------------------------------------------------------------
- * Routing — one branch per row of Setup v1 §4.
+ * Routing — one branch per row of Setup v1 §4, for two products.
  *
- * NOTE: the webhook never writes ONBOARDED (owned by the Brevo automations' last step) or
- * PERSONAL_HOLD (set by hand before personal outreach). Don't add them here.
+ * ADD-ONLY: a branch joins lists and writes attributes; it never takes a contact off a list
+ * (guide C4). Brevo's automations do all removing and exiting.
+ *
+ * Lists by product:          Customer History ('ch')    Win-Back ('wb')
+ *   trial started             Trial — Active (trial)     Trial — Win-Back (trial_wb)
+ *   paid                      Customers — Pro (pro)      Customers — Win-Back (pro_wb)
+ *   free install, opted in    Free — Opted In (free)     — (Win-Back has no free plan)
+ *   uninstalled               Uninstalled (uninstalled), either product
+ *
+ * PLAN and CH_TRIAL_END describe Customer History only; a Win-Back event never writes them.
+ *
+ * NOTE: the webhook never writes ONBOARDED (owned by the Brevo automations' last step),
+ * PERSONAL_HOLD (set by hand before personal outreach) or OPTED_IN (set by Brevo at trial entry,
+ * from FS_MARKETING — guide G2 d). Don't add them here.
  * ---------------------------------------------------------------------- */
 
 /**
  * Route one event to Brevo actions.
  *
+ * @param string $type    Freemius event type.
+ * @param string $email   The user's email.
+ * @param array  $event   Decoded envelope.
+ * @param string $product 'ch' | 'wb', from pd_fsw_verify_product().
  * @return string processed | ignored | skipped. Throws RuntimeException on a Brevo failure (→ HTTP 500).
  */
-function pd_fsw_route_event( $type, $email, array $event ) {
+function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 	if ( ! $email ) {
 		return 'ignored'; // Nothing to sync without an email.
 	}
+	$is_wb = ( 'wb' === $product );
 
 	$install_type = pd_fsw_types( 'PD_FS_INSTALL_EVENTS', 'install.installed' );
-	$uninstall    = pd_fsw_types( 'PD_FS_UNINSTALL_EVENTS', 'install.uninstalled,install.deactivated' );
-	$trial_types  = pd_fsw_types( 'PD_FS_TRIAL_EVENT_TYPE', 'install.trial.started,license.created,subscription.created' );
+	// Uninstall only: a deactivation is not a removal, and joining Uninstalled ends every track.
+	$uninstall    = pd_fsw_types( 'PD_FS_UNINSTALL_EVENTS', 'install.uninstalled' );
+	// user.trial.started = a trial started on the website (no install yet); install.trial.started =
+	// one started inside the plugin.
+	$trial_types  = pd_fsw_types( 'PD_FS_TRIAL_EVENT_TYPE', 'install.trial.started,user.trial.started,license.created,subscription.created' );
 	// license.created without a trial flag covers dashboard-issued/gifted licenses, which fire no
 	// payment event; for a normal purchase the extra sync is idempotent (same end state).
 	$paid_types   = pd_fsw_types( 'PD_FS_PAID_EVENT_TYPES', 'subscription.created,payment.created,license.created' );
-	// install.trial.cancelled belongs here, not with $cancelled: both end at PLAN=free, but the
-	// cancel branch also strips Pro — wrong for someone who was only ever on a trial.
 	$expired      = pd_fsw_types( 'PD_FS_TRIAL_EXPIRED_EVENTS', 'install.trial.expired,install.trial.cancelled,license.expired' );
 	$extended     = pd_fsw_types( 'PD_FS_TRIAL_EXTENDED_EVENTS', 'install.trial.extended' );
 	$cancelled    = pd_fsw_types( 'PD_FS_CANCEL_EVENT_TYPES', 'license.cancelled,subscription.cancelled,payment.refund' );
@@ -461,125 +635,125 @@ function pd_fsw_route_event( $type, $email, array $event ) {
 
 	$is_trial = pd_fsw_is_trial( $event, $type );
 	$optin    = pd_fsw_optin( $event );
+	$contact  = pd_fsw_get_contact( $email ); // One lookup per event; null = not in Brevo yet.
 
-	// --- Marketing opt-in / opt-out → flip the attribute only (gates the newsletter segment).
+	// Consent, written to both names: MARKETING_OPTIN (the newsletter segment) and FS_MARKETING
+	// (guide C4/G2 d: Brevo derives OPTED_IN from it at trial entry). '' when the payload is silent.
+	$consent = array( 'MARKETING_OPTIN' => $optin, 'FS_MARKETING' => $optin );
+	// Who and where, plus what is written when the webhook may add the contact.
+	$adds    = array_merge(
+		array( 'FS_USER_ID' => pd_fsw_user_id( $event ), 'SITE_URL' => pd_fsw_site_url( $event ) ),
+		pd_fsw_product_attr( $contact, $product ),
+		pd_fsw_source_attr( $contact ),
+		pd_fsw_first_name_attr( $contact, $event )
+	);
+	// INSTALL_STATUS=active only when the event is about an install (a website trial or purchase
+	// can come before the plugin is installed).
+	$active  = pd_fsw_obj( $event, 'install' ) ? array( 'INSTALL_STATUS' => 'active' ) : array();
+
+	// --- Marketing opt-in / opt-out → flip the consent attributes only.
 	if ( $type === $opted_in ) {
 		// Opting in is itself grounds to create the contact (§4 creation rule).
-		$contact = pd_fsw_get_contact( $email );
-		pd_fsw_sync( $email, array_merge( array( 'MARKETING_OPTIN' => 'yes' ), pd_fsw_source_attr( $contact ) ), array(), array(), true, $contact );
+		pd_fsw_sync( $email, array_merge( $consent, array( 'MARKETING_OPTIN' => 'yes', 'FS_MARKETING' => 'yes' ), $adds ), array(), true, $contact );
 		return 'processed';
 	}
 	if ( $type === $opted_out ) {
-		pd_fsw_sync( $email, array( 'MARKETING_OPTIN' => 'no' ), array(), array(), false );
-		return 'processed';
+		$done = pd_fsw_sync( $email, array( 'MARKETING_OPTIN' => 'no', 'FS_MARKETING' => 'no' ), array(), false, $contact );
+		return $done ? 'processed' : 'skipped';
 	}
 
 	// --- Converted to paid (subscription OR one-time/lifetime — never rely on subscription.created alone).
 	if ( in_array( $type, $paid_types, true ) && ! $is_trial ) {
-		$contact = pd_fsw_get_contact( $email );
 		pd_fsw_sync(
 			$email,
-			array_merge(
-				array( 'PLAN' => 'pro', 'INSTALL_STATUS' => 'active', 'MARKETING_OPTIN' => $optin, 'FS_USER_ID' => pd_fsw_user_id( $event ), 'SITE_URL' => pd_fsw_site_url( $event ) ),
-				pd_fsw_source_attr( $contact )
-			),
-			array( pd_fsw_list( 'pro' ) ),
-			array( pd_fsw_list( 'trial' ), pd_fsw_list( 'free' ), pd_fsw_list( 'suppressed' ) ),
+			array_merge( $consent, $adds, $active, $is_wb ? array() : array( 'PLAN' => 'pro' ) ),
+			array( pd_fsw_list( $is_wb ? 'pro_wb' : 'pro' ) ),
 			true,
 			$contact
 		);
 		return 'processed';
 	}
 
-	// --- Trial started → Trial list, off Free, regardless of opt-in (§4: "regardless of opt-in").
+	// --- Trial started (in the plugin or on the website) → the product's trial list, regardless
+	//     of opt-in (§4). Customer History's trial end also goes to CH_TRIAL_END, which Win-Back's
+	//     track reads for email B4 — so a later Win-Back trial cannot overwrite it.
 	if ( in_array( $type, $trial_types, true ) && $is_trial ) {
 		list( $trial_start, $trial_end ) = pd_fsw_trial_dates( $event );
-		$contact = pd_fsw_get_contact( $email );
+		$attr = array(
+			'TRIAL_START'  => $trial_start,
+			'TRIAL_END'    => $trial_end,
+			'TRIAL_SOURCE' => pd_fsw_trial_source( $type ),
+		);
+		if ( ! $is_wb ) {
+			$attr['PLAN']         = 'trial';
+			$attr['CH_TRIAL_END'] = $trial_end;
+		}
 		pd_fsw_sync(
 			$email,
-			array_merge(
-				array(
-					'PLAN'            => 'trial',
-					'INSTALL_STATUS'  => 'active',
-					'TRIAL_START'     => $trial_start,
-					'TRIAL_END'       => $trial_end,
-					'MARKETING_OPTIN' => $optin,
-					'FS_USER_ID'      => pd_fsw_user_id( $event ),
-					'SITE_URL'        => pd_fsw_site_url( $event ),
-				),
-				pd_fsw_source_attr( $contact )
-			),
-			array( pd_fsw_list( 'trial' ) ),
-			array( pd_fsw_list( 'free' ), pd_fsw_list( 'suppressed' ) ),
+			array_merge( $consent, $adds, $active, $attr ),
+			array( pd_fsw_list( $is_wb ? 'trial_wb' : 'trial' ) ),
 			true,
 			$contact
 		);
 		return 'processed';
 	}
 
-	// --- Trial extended → refresh TRIAL_END only. The A2 automation's waits are date-driven, so a
-	//     stale TRIAL_END would fire the "your trial ends tomorrow" mail on the wrong day.
-	//     TRIAL_START is deliberately untouched: an extension event's timestamp is not the trial
-	//     start, and pd_fsw_sync() drops what we don't send. Update-only and list-neutral: they
-	//     are already on Trial, and this alone never justifies storing someone we don't have.
+	// --- Trial extended → refresh the end date only (and CH_TRIAL_END for Customer History, which
+	//     B4's date-driven entry reads). TRIAL_START is deliberately untouched: an extension
+	//     event's timestamp is not the trial start. Update-only and list-neutral.
 	if ( in_array( $type, $extended, true ) ) {
 		list( , $trial_end ) = pd_fsw_trial_dates( $event );
-		$done = pd_fsw_sync( $email, array( 'TRIAL_END' => $trial_end ), array(), array(), false );
+		$attr = array( 'TRIAL_END' => $trial_end );
+		if ( ! $is_wb ) {
+			$attr['CH_TRIAL_END'] = $trial_end;
+		}
+		$done = pd_fsw_sync( $email, $attr, array(), false, $contact );
 		return $done ? 'processed' : 'skipped';
 	}
 
-	// --- Trial expired unconverted, or a licence cancelled/refunded → back to free.
-	//     Update-only: someone who was never synced stays unsynced.
+	// --- Trial expired unconverted, or a licence cancelled/refunded. Update-only: someone who was
+	//     never synced stays unsynced. No list changes: the contact stays on its trial or customers
+	//     list, and Brevo's automations decide what follows. Customer History's PLAN goes back to
+	//     free; a Win-Back event leaves PLAN alone (it is Customer History's).
 	if ( in_array( $type, $expired, true ) || in_array( $type, $cancelled, true ) ) {
-		$contact = pd_fsw_get_contact( $email );
 		if ( null === $contact ) {
 			return 'skipped';
 		}
-		$known_optin = $optin ? $optin : pd_fsw_contact_attr( $contact, 'MARKETING_OPTIN' );
-		$add         = ( 'yes' === $known_optin ) ? array( pd_fsw_list( 'free' ) ) : array();
-		// Strip Pro on cancel/refund, and also when a NON-trial license lapses (license.expired
-		// without a trial flag = a paid annual running out — churn, so off the Customers list).
-		// A trial-flagged expiry leaves Pro alone: an existing Pro customer whose separate trial
-		// ends must keep their membership.
-		$remove      = ( in_array( $type, $cancelled, true ) || ! $is_trial )
-			? array( pd_fsw_list( 'pro' ), pd_fsw_list( 'trial' ) )
-			: array( pd_fsw_list( 'trial' ) );
-		pd_fsw_sync( $email, array( 'PLAN' => 'free', 'MARKETING_OPTIN' => $optin ), $add, $remove, false, $contact );
+		pd_fsw_sync( $email, array_merge( $consent, $is_wb ? array() : array( 'PLAN' => 'free' ) ), array(), false, $contact );
 		return 'processed';
 	}
 
-	// --- Uninstall → flag it; optionally park them on Suppressed. Never creates a contact.
+	// --- Uninstall (either product) → flag it and join Uninstalled, which every track exits on.
+	//     Never creates a contact.
 	if ( in_array( $type, $uninstall, true ) ) {
-		$suppressed = pd_fsw_list( 'suppressed' );
-		$done       = pd_fsw_sync( $email, array( 'INSTALL_STATUS' => 'uninstalled' ), $suppressed ? array( $suppressed ) : array(), array(), false );
+		$done = pd_fsw_sync( $email, array( 'INSTALL_STATUS' => 'uninstalled' ), array( pd_fsw_list( 'uninstalled' ) ), false, $contact );
 		return $done ? 'processed' : 'skipped';
 	}
 
-	// --- Install / reinstall. Only syncs a free user who actually consented (§4 creation rule).
+	// --- Install / reinstall.
 	if ( in_array( $type, $install_type, true ) ) {
-		$contact  = pd_fsw_get_contact( $email );
 		$is_known = ( null !== $contact );
+		if ( $is_wb ) {
+			// Win-Back has no free plan: its install never creates a contact or joins Free — the
+			// trial or purchase that follows does that.
+			if ( ! $is_known ) {
+				return 'skipped';
+			}
+			pd_fsw_sync( $email, array_merge( $consent, $adds, array( 'INSTALL_STATUS' => 'active' ) ), array(), false, $contact );
+			return 'processed';
+		}
+		// Customer History: only syncs a free user who actually consented (§4 creation rule).
 		if ( ! $is_known && 'yes' !== $optin ) {
 			return 'skipped'; // Data minimisation: free + no consent is never stored.
 		}
 		$plan = pd_fsw_contact_attr( $contact, 'PLAN' );
-		$attr = array(
-			'INSTALL_STATUS'  => 'active',
-			'MARKETING_OPTIN' => $optin,
-			'FS_USER_ID'      => pd_fsw_user_id( $event ),
-			'SITE_URL'        => pd_fsw_site_url( $event ),
-		);
+		$attr = array( 'INSTALL_STATUS' => 'active' );
 		// Don't demote a trial/pro contact to free on a reinstall.
 		if ( ! in_array( $plan, array( 'trial', 'pro' ), true ) ) {
 			$attr['PLAN'] = 'free';
 		}
-		// SOURCE is first-touch only (§3) — write it solely when we are creating the contact.
-		if ( ! $is_known ) {
-			$attr['SOURCE'] = 'freemius';
-		}
-		$add    = ( 'yes' === $optin && ! in_array( $plan, array( 'trial', 'pro' ), true ) ) ? array( pd_fsw_list( 'free' ) ) : array();
-		$remove = array( pd_fsw_list( 'suppressed' ) ); // Reinstall un-suppresses.
-		pd_fsw_sync( $email, $attr, $add, $remove, true, $contact );
+		$add = ( 'yes' === $optin && ! in_array( $plan, array( 'trial', 'pro' ), true ) ) ? array( pd_fsw_list( 'free' ) ) : array();
+		pd_fsw_sync( $email, array_merge( $consent, $adds, $attr ), $add, true, $contact );
 		return 'processed';
 	}
 
@@ -600,7 +774,8 @@ add_action( 'rest_api_init', function () {
 
 /**
  * permission_callback — the security gate. URL token (cheap first check) + HMAC-SHA256 on the RAW
- * body against the Freemius product secret key (constant-time). Runs before the callback.
+ * body against the secret key of the product the envelope names (constant-time). Runs before the
+ * callback.
  */
 function pd_fsw_authorize( WP_REST_Request $request ) {
 	// 1) URL token.
@@ -610,17 +785,11 @@ function pd_fsw_authorize( WP_REST_Request $request ) {
 		return new WP_Error( 'pd_fsw_bad_token', 'bad token', array( 'status' => 401 ) );
 	}
 
-	// 2) HMAC signature over the exact raw body.
-	$secret = pd_fsw_cfg( 'PD_FS_SECRET_KEY', 'pd_fs_secret_key' );
-	if ( ! $secret ) {
-		pd_fsw_log( 'REJECTED secret key not configured' );
-		return new WP_Error( 'pd_fsw_no_secret', 'not configured', array( 'status' => 500 ) );
-	}
-	$expected  = hash_hmac( 'sha256', $request->get_body(), $secret );
-	$signature = (string) $request->get_header( 'x_signature' ); // WP normalises "X-Signature".
-	if ( ! hash_equals( $expected, $signature ) ) {
-		pd_fsw_log( 'REJECTED bad signature' );
-		return new WP_Error( 'pd_fsw_bad_signature', 'invalid signature', array( 'status' => 401 ) );
+	// 2) HMAC signature over the exact raw body, with that product's own secret.
+	$product = pd_fsw_verify_product( $request->get_body(), (string) $request->get_header( 'x_signature' ) ); // WP normalises "X-Signature".
+	if ( is_wp_error( $product ) ) {
+		pd_fsw_log( 'REJECTED ' . $product->get_error_code() );
+		return $product;
 	}
 	return true;
 }
@@ -649,16 +818,22 @@ function pd_fsw_handle( WP_REST_Request $request ) {
 		return new WP_REST_Response( 'duplicate', 200 );
 	}
 
+	// Already verified in pd_fsw_authorize(); asked again only to learn which product it was.
+	$product = pd_fsw_verify_product( $raw, (string) $request->get_header( 'x_signature' ) );
+	if ( is_wp_error( $product ) ) {
+		return new WP_REST_Response( 'unauthorized', 401 );
+	}
+
 	pd_fsw_capture_payload( $type, $raw );
 
 	try {
-		$status = pd_fsw_route_event( $type, $email, $event );
+		$status = pd_fsw_route_event( $type, $email, $event, $product );
 		pd_fsw_mark_processed( $id, $type, $email, $status );
-		pd_fsw_log( "OK id=$id type=$type email=$email status=$status" );
+		pd_fsw_log( "OK id=$id product=$product type=$type email=$email status=$status" );
 		return new WP_REST_Response( 'ok', 200 );
 	} catch ( Throwable $e ) {
 		// Do NOT mark processed — let Freemius retry (or re-send from the dashboard) later.
-		pd_fsw_log( "ERROR id=$id type=$type email=$email :: " . $e->getMessage() );
+		pd_fsw_log( "ERROR id=$id product=$product type=$type email=$email :: " . $e->getMessage() );
 		return new WP_REST_Response( 'error', 500 );
 	}
 }
