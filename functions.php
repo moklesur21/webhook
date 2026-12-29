@@ -448,17 +448,21 @@ function pd_fsw_optin( array $event ) {
  * that already carry a zone (…Z, +02:00) are left for strtotime() to parse as-is.
  */
 function pd_fsw_date( $value ) {
+	$ts = pd_fsw_timestamp( $value );
+	return $ts ? gmdate( 'Y-m-d', $ts ) : '';
+}
+
+/** A Freemius timestamp as Unix time, a bare one read as UTC. 0 when empty or unreadable. */
+function pd_fsw_timestamp( $value ) {
 	if ( empty( $value ) ) {
-		return '';
+		return 0;
 	}
 	if ( is_numeric( $value ) ) {
-		$ts = (int) $value;
-	} else {
-		$value = trim( (string) $value );
-		$bare  = (bool) preg_match( '/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/', $value );
-		$ts    = strtotime( $bare ? $value . ' UTC' : $value );
+		return (int) $value;
 	}
-	return $ts ? gmdate( 'Y-m-d', $ts ) : '';
+	$value = trim( (string) $value );
+	$bare  = (bool) preg_match( '/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/', $value );
+	return (int) strtotime( $bare ? $value . ' UTC' : $value );
 }
 
 /** First non-empty $fields hit across $objects, normalised to Y-m-d. '' when none match. */
@@ -481,49 +485,110 @@ function pd_fsw_first_date( array $objects, array $fields ) {
  * Real install.trial.started payloads (see pd_fsw_recent_payloads) carry trial_ends but no
  * trial_starts; the event envelope's own `created` IS the trial start there. Never fall back
  * to install.created — that is the install date, days earlier on a free→trial upgrade.
- * The envelope's `data` is read last: a website trial (user.trial.started) has no install yet,
- * and its exact shape is to be confirmed against the first real one.
+ * A website trial (user.trial.started) has no install and no end date anywhere: its data is
+ * {"license_id", "trial_plan_id", "days"}, so its end is the event's `created` plus `days`
+ * (seen in Freemius on 24 and 29 Dec 2026).
  *
  * @return array{0:string,1:string} [start, end], either may be ''.
  */
 function pd_fsw_trial_dates( array $event ) {
-	$data    = ( isset( $event['data'] ) && is_array( $event['data'] ) ) ? $event['data'] : array();
+	$data    = pd_fsw_data( $event );
 	$objects = array( pd_fsw_obj( $event, 'license' ), pd_fsw_obj( $event, 'install' ), $data );
 	$start   = pd_fsw_first_date( $objects, array( 'trial_starts' ) );
 	if ( '' === $start && ! empty( $event['created'] ) ) {
 		$start = pd_fsw_date( $event['created'] );
 	}
-	return array(
-		$start,
-		pd_fsw_first_date( $objects, array( 'trial_ends', 'expiration' ) ),
-	);
+	$end = pd_fsw_first_date( $objects, array( 'trial_ends', 'expiration' ) );
+	if ( '' === $end && ! empty( $event['created'] ) && isset( $data['days'] ) && is_numeric( $data['days'] ) && $data['days'] > 0 ) {
+		$created = pd_fsw_timestamp( $event['created'] );
+		$end     = $created ? gmdate( 'Y-m-d', $created + (int) $data['days'] * DAY_IN_SECONDS ) : '';
+	}
+	return array( $start, $end );
+}
+
+/** The envelope's `data` as an array (decoded when it arrives as a JSON string); array() when it is neither. */
+function pd_fsw_data( array $event ) {
+	$data = isset( $event['data'] ) ? $event['data'] : array();
+	if ( is_string( $data ) ) {
+		$data = json_decode( $data, true );
+	}
+	return is_array( $data ) ? $data : array();
+}
+
+/** Freemius license id, from the license object or the envelope's data. '' when the event names none. */
+function pd_fsw_license_id( array $event ) {
+	$license = pd_fsw_obj( $event, 'license' );
+	$data    = pd_fsw_data( $event );
+	$id      = ! empty( $license['id'] ) ? $license['id'] : ( isset( $data['license_id'] ) ? $data['license_id'] : '' );
+	return preg_replace( '/\D/', '', is_scalar( $id ) ? (string) $id : '' );
 }
 
 /**
- * Detect whether an event is about a trial.
+ * Is this "paid" event really a purchase or a gifted licence — and not a trial's?
  *
- * @param array  $event Decoded envelope.
- * @param string $type  Event type. For install.trial.* and user.trial.* the name IS the
- *                      authority — no payload sniffing needed, and none is reliable (those carry
- *                      no license object).
+ * Never read the install here: after a purchase it still holds the old trial's `trial_ends`.
+ *
+ * - payment.created: always. A trial takes no money.
+ * - subscription.created: unless the subscription itself is still in a trial.
+ * - license.created: Freemius sends it for a website trial too, and nothing on that licence says
+ *   "trial". A purchase has its own events, so this one matters only for a licence given from the
+ *   dashboard. It counts when the licence is not one a user.trial.started has named, and is lifetime
+ *   or runs longer than any trial (PD_FS_TRIAL_MAX_DAYS). When the body does not settle it, it does
+ *   not count: lists are add-only, so a wrong join cannot be taken back, and a missing one can be
+ *   made by hand. So a gifted licence of PD_FS_TRIAL_MAX_DAYS or fewer has to be added by hand.
  */
-function pd_fsw_is_trial( array $event, $type = '' ) {
-	if ( false !== strpos( (string) $type, '.trial.' ) ) {
+function pd_fsw_is_purchase( array $event, $type ) {
+	if ( 'payment.created' === $type ) {
 		return true;
 	}
-	foreach ( array( 'license', 'install' ) as $key ) {
-		$obj = pd_fsw_obj( $event, $key );
-		if ( isset( $obj['is_trial'] ) ) {
-			return (bool) $obj['is_trial'];
-		}
-		if ( array_key_exists( 'trial_ends', $obj ) ) {
-			return ! empty( $obj['trial_ends'] );
-		}
+	$license = pd_fsw_obj( $event, 'license' );
+	if ( ! empty( $license['is_trial'] ) ) {
+		return false;
 	}
-	if ( isset( $event['data'] ) && 'trial' === $event['data'] ) {
+	$at = ! empty( $event['created'] ) ? pd_fsw_timestamp( $event['created'] ) : time();
+	if ( 'subscription.created' === $type ) {
+		$subscription = pd_fsw_obj( $event, 'subscription' );
+		return empty( $subscription['trial_ends'] ) || pd_fsw_timestamp( $subscription['trial_ends'] ) <= $at;
+	}
+	if ( 'license.created' === $type ) {
+		if ( pd_fsw_is_trial_license( pd_fsw_license_id( $event ) ) || ! array_key_exists( 'expiration', $license ) ) {
+			return false;
+		}
+		if ( empty( $license['expiration'] ) ) {
+			return true; // Lifetime.
+		}
+		$max_days = (int) pd_fsw_cfg( 'PD_FS_TRIAL_MAX_DAYS', null, 45 );
+		return pd_fsw_timestamp( $license['expiration'] ) - $at > $max_days * DAY_IN_SECONDS;
+	}
+	return true;
+}
+
+/* The event table's `status` doubles as the webhook's own memory, so that the order events arrive
+ * in does not matter: 'trial:<license id>' on a website trial's start, 'paid:<product>' on a purchase. */
+
+/** Has a user.trial.started named this licence as a trial's? */
+function pd_fsw_is_trial_license( $license_id ) {
+	global $wpdb;
+	if ( '' === (string) $license_id ) {
+		return false;
+	}
+	// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is internal.
+	return (bool) $wpdb->get_var( $wpdb->prepare( 'SELECT 1 FROM ' . pd_fsw_table() . ' WHERE status = %s LIMIT 1', 'trial:' . $license_id ) );
+}
+
+/**
+ * Is the contact a Customer History customer, as far as a trial's events are concerned? PLAN in
+ * Brevo says so; a purchase handled in the last day does too, because Brevo can still return the
+ * old PLAN in the seconds after it was written.
+ */
+function pd_fsw_is_pro( $email, $contact ) {
+	global $wpdb;
+	if ( 'pro' === pd_fsw_contact_attr( $contact, 'PLAN' ) ) {
 		return true;
 	}
-	return false;
+	$since = gmdate( 'Y-m-d H:i:s', strtotime( current_time( 'mysql' ) . ' UTC' ) - DAY_IN_SECONDS );
+	// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is internal.
+	return (bool) $wpdb->get_var( $wpdb->prepare( 'SELECT 1 FROM ' . pd_fsw_table() . ' WHERE email = %s AND status = %s AND created_at > %s LIMIT 1', $email, 'paid:ch', $since ) );
 }
 
 /**
@@ -610,7 +675,8 @@ function pd_fsw_types( $const, $default ) {
  * @param string $email   The user's email.
  * @param array  $event   Decoded envelope.
  * @param string $product 'ch' | 'wb', from pd_fsw_verify_product().
- * @return string processed | ignored | skipped. Throws RuntimeException on a Brevo failure (→ HTTP 500).
+ * @return string processed | ignored | skipped | held (a trial's licence or subscription, left to the
+ *                trial's own event) | trial:<license id> | paid:<product>. Throws RuntimeException on a Brevo failure (→ HTTP 500).
  */
 function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 	if ( ! $email ) {
@@ -623,9 +689,9 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 	$uninstall    = pd_fsw_types( 'PD_FS_UNINSTALL_EVENTS', 'install.uninstalled' );
 	// user.trial.started = a trial started on the website (no install yet); install.trial.started =
 	// one started inside the plugin.
-	$trial_types  = pd_fsw_types( 'PD_FS_TRIAL_EVENT_TYPE', 'install.trial.started,user.trial.started,license.created,subscription.created' );
-	// license.created without a trial flag covers dashboard-issued/gifted licenses, which fire no
-	// payment event; for a normal purchase the extra sync is idempotent (same end state).
+	$trial_types  = pd_fsw_types( 'PD_FS_TRIAL_EVENT_TYPE', 'install.trial.started,user.trial.started' );
+	// license.created covers dashboard-issued/gifted licenses, which fire no payment event;
+	// pd_fsw_is_purchase() tells them from a website trial's licence.
 	$paid_types   = pd_fsw_types( 'PD_FS_PAID_EVENT_TYPES', 'subscription.created,payment.created,license.created' );
 	$expired      = pd_fsw_types( 'PD_FS_TRIAL_EXPIRED_EVENTS', 'install.trial.expired,install.trial.cancelled,license.expired' );
 	$extended     = pd_fsw_types( 'PD_FS_TRIAL_EXTENDED_EVENTS', 'install.trial.extended' );
@@ -633,7 +699,6 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 	$opted_in     = (string) pd_fsw_cfg( 'PD_FS_OPTED_IN_EVENT', null, 'user.marketing.opted_in' );
 	$opted_out    = (string) pd_fsw_cfg( 'PD_FS_OPTED_OUT_EVENT', null, 'user.marketing.opted_out' );
 
-	$is_trial = pd_fsw_is_trial( $event, $type );
 	$optin    = pd_fsw_optin( $event );
 	$contact  = pd_fsw_get_contact( $email ); // One lookup per event; null = not in Brevo yet.
 
@@ -663,7 +728,10 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 	}
 
 	// --- Converted to paid (subscription OR one-time/lifetime — never rely on subscription.created alone).
-	if ( in_array( $type, $paid_types, true ) && ! $is_trial ) {
+	if ( in_array( $type, $paid_types, true ) ) {
+		if ( ! pd_fsw_is_purchase( $event, $type ) ) {
+			return 'held';
+		}
 		pd_fsw_sync(
 			$email,
 			array_merge( $consent, $adds, $active, $is_wb ? array() : array( 'PLAN' => 'pro' ) ),
@@ -671,13 +739,13 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 			true,
 			$contact
 		);
-		return 'processed';
+		return 'paid:' . $product;
 	}
 
 	// --- Trial started (in the plugin or on the website) → the product's trial list, regardless
 	//     of opt-in (§4). Customer History's trial end also goes to CH_TRIAL_END, which Win-Back's
 	//     track reads for email B4 — so a later Win-Back trial cannot overwrite it.
-	if ( in_array( $type, $trial_types, true ) && $is_trial ) {
+	if ( in_array( $type, $trial_types, true ) ) {
 		list( $trial_start, $trial_end ) = pd_fsw_trial_dates( $event );
 		$attr = array(
 			'TRIAL_START'  => $trial_start,
@@ -685,7 +753,8 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 			'TRIAL_SOURCE' => pd_fsw_trial_source( $type ),
 		);
 		if ( ! $is_wb ) {
-			$attr['PLAN']         = 'trial';
+			// A trial event that arrives late (a retry) never takes a customer back to trial.
+			$attr['PLAN']         = pd_fsw_is_pro( $email, $contact ) ? '' : 'trial';
 			$attr['CH_TRIAL_END'] = $trial_end;
 		}
 		pd_fsw_sync(
@@ -695,7 +764,8 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 			true,
 			$contact
 		);
-		return 'processed';
+		$license_id = pd_fsw_license_id( $event );
+		return '' !== $license_id ? substr( 'trial:' . $license_id, 0, 20 ) : 'processed';
 	}
 
 	// --- Trial extended → refresh the end date only (and CH_TRIAL_END for Customer History, which
@@ -719,7 +789,11 @@ function pd_fsw_route_event( $type, $email, array $event, $product = 'ch' ) {
 		if ( null === $contact ) {
 			return 'skipped';
 		}
-		pd_fsw_sync( $email, array_merge( $consent, $is_wb ? array() : array( 'PLAN' => 'free' ) ), array(), false, $contact );
+		// A purchase ends the trial, so Freemius sends install.trial.cancelled with it, before or
+		// after the payment; and the trial's own licence runs out later. Neither undoes the purchase.
+		$ends_trial = false !== strpos( $type, '.trial.' ) || pd_fsw_is_trial_license( pd_fsw_license_id( $event ) );
+		$keep_plan  = $is_wb || ( $ends_trial && pd_fsw_is_pro( $email, $contact ) );
+		pd_fsw_sync( $email, array_merge( $consent, $keep_plan ? array() : array( 'PLAN' => 'free' ) ), array(), false, $contact );
 		return 'processed';
 	}
 
@@ -826,7 +900,19 @@ function pd_fsw_handle( WP_REST_Request $request ) {
 
 	pd_fsw_capture_payload( $type, $raw );
 
+	// One event of a contact at a time: a purchase sends several in the same second, and each one
+	// reads the contact before it writes. No lock in time → 500, so Freemius retries.
+	global $wpdb;
+	$lock = 'pd_fsw_' . md5( strtolower( $email ) );
+	if ( '' !== $email && '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 20)', $lock ) ) ) {
+		pd_fsw_log( "BUSY id=$id type=$type" );
+		return new WP_REST_Response( 'busy', 500 );
+	}
+
 	try {
+		if ( pd_fsw_already_processed( $id ) ) { // The same event, sent twice at once.
+			return new WP_REST_Response( 'duplicate', 200 );
+		}
 		$status = pd_fsw_route_event( $type, $email, $event, $product );
 		pd_fsw_mark_processed( $id, $type, $email, $status );
 		pd_fsw_log( "OK id=$id product=$product type=$type email=$email status=$status" );
@@ -835,6 +921,10 @@ function pd_fsw_handle( WP_REST_Request $request ) {
 		// Do NOT mark processed — let Freemius retry (or re-send from the dashboard) later.
 		pd_fsw_log( "ERROR id=$id product=$product type=$type email=$email :: " . $e->getMessage() );
 		return new WP_REST_Response( 'error', 500 );
+	} finally {
+		if ( '' !== $email ) {
+			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
 	}
 }
 /*

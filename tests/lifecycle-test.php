@@ -179,7 +179,10 @@ function brevo_req( $method, $path, $body = null ) {
  * (plugin_id at the top) and signed with that product's secret. Returns the http result plus
  * the id/raw used, so a duplicate can be replayed byte-for-byte.
  *
- * Flags: id, raw (replay), bad_token, bad_sig, sign_as (another product's key), plugin_id.
+ * `data` and `install_id` are as Freemius's API records them: no install on a website trial or on
+ * any license.created, and nothing on a trial's licence that says it is a trial.
+ *
+ * Flags: data, id, raw (replay), bad_token, bad_sig, sign_as (another product's key), plugin_id.
  */
 function fire_event( $prod, $type, array $objects, array $flags = array() ) {
 	global $endpoint, $token, $product;
@@ -192,6 +195,8 @@ function fire_event( $prod, $type, array $objects, array $flags = array() ) {
 		'plugin_id' => isset( $flags['plugin_id'] ) ? $flags['plugin_id'] : $product[ $prod ]['id'],
 		// Real envelopes carry `created` (event time) — the webhook uses it as the trial-start fallback.
 		'created'   => gmdate( 'Y-m-d H:i:s' ),
+		'install_id' => isset( $objects['install']['id'] ) ? $objects['install']['id'] : null,
+		'data'      => isset( $flags['data'] ) ? $flags['data'] : null,
 		'objects'   => $objects,
 		'is_live'   => false,
 	) );
@@ -206,8 +211,8 @@ function fire_event( $prod, $type, array $objects, array $flags = array() ) {
 }
 
 /** Fire an event that must be accepted (HTTP 200). */
-function fire_ok( $prod, $type, array $objects ) {
-	$res = fire_event( $prod, $type, $objects );
+function fire_ok( $prod, $type, array $objects, $data = null ) {
+	$res = fire_event( $prod, $type, $objects, array( 'data' => $data ) );
 	check( "$prod $type accepted (200)", 200 === $res['code'], "HTTP {$res['code']}: {$res['body']}" );
 	return $res;
 }
@@ -446,23 +451,34 @@ $trial_install['trial_ends'] = "$extended 00:10:00";
 fire_ok( 'ch', 'install.trial.extended', array( 'user' => $user1, 'install' => $trial_install ) );
 assert_contact( 'CH4', $c1, array( 'PLAN' => 'trial', 'TRIAL_START' => $today, 'TRIAL_END' => $extended, 'CH_TRIAL_END' => $extended ), pick( 'Trial — Active' ) );
 
-echo "\nCH 5 — payment → Customers — Pro, PLAN=pro; still on Trial — Active and Free (add-only)\n";
-$paid_license = array( 'id' => 333001, 'is_trial' => false, 'expiration' => "$next_year 00:10:00" );
-fire_ok( 'ch', 'payment.created', array( 'user' => $user1, 'install' => $install1, 'license' => $paid_license ) );
+echo "\nCH 5 — purchase during the trial, its four events in Freemius's order → Customers — Pro, PLAN=pro, the trial's end not moved; still on Trial — Active and Free (add-only)\n";
+// The install still holds a trial end after the purchase, set to a minute before it.
+$paid_license    = array( 'id' => 333001, 'expiration' => "$next_year 00:10:00" );
+$bought_install  = array( 'trial_ends' => gmdate( 'Y-m-d H:i:s', time() - 60 ) ) + $trial_install;
+$bought_sub      = array( 'id' => 333101, 'license_id' => 333001, 'trial_ends' => null );
+$cancelled_trial = array( 'user' => $user1, 'install' => $bought_install );
+fire_ok( 'ch', 'subscription.created', array( 'user' => $user1, 'install' => $bought_install, 'subscription' => $bought_sub ) );
+fire_ok( 'ch', 'license.created', array( 'user' => $user1, 'license' => $paid_license ), array( 'license_id' => '333001' ) );
+fire_ok( 'ch', 'install.trial.cancelled', $cancelled_trial );
+fire_ok( 'ch', 'payment.created', array( 'user' => $user1, 'install' => $bought_install, 'license' => $paid_license ) );
 assert_contact(
 	'CH5', $c1,
-	array( 'PLAN' => 'pro', 'INSTALL_STATUS' => 'active' ),
+	array( 'PLAN' => 'pro', 'INSTALL_STATUS' => 'active', 'TRIAL_START' => $today, 'TRIAL_END' => $extended, 'CH_TRIAL_END' => $extended ),
 	pick( 'Customers — Pro', 'Trial — Active', 'Free' ),
 	pick( 'Customers — Win-Back' )
 );
+
+echo "\nCH 5b — the same install.trial.cancelled, this time after the payment → PLAN stays pro\n";
+fire_ok( 'ch', 'install.trial.cancelled', $cancelled_trial );
+assert_contact( 'CH5b', $c1, array( 'PLAN' => 'pro', 'TRIAL_END' => $extended, 'CH_TRIAL_END' => $extended ), pick( 'Customers — Pro' ) );
 
 echo "\nCH 6 — licence cancelled → PLAN=free; still on Customers — Pro (Brevo decides what follows)\n";
 fire_ok( 'ch', 'license.cancelled', array( 'user' => $user1, 'install' => $install1, 'license' => $paid_license ) );
 assert_contact( 'CH6', $c1, array( 'PLAN' => 'free' ), pick( 'Customers — Pro' ) );
 
 echo "\nCH 7 — dashboard-issued (gifted) license.created → PLAN=pro\n";
-$gift_license = array( 'id' => 444001, 'is_trial' => false, 'expiration' => "$next_year 00:10:00" );
-fire_ok( 'ch', 'license.created', array( 'user' => $user1, 'install' => $install1, 'license' => $gift_license ) );
+$gift_license = array( 'id' => 444001, 'expiration' => "$next_year 00:10:00" );
+fire_ok( 'ch', 'license.created', array( 'user' => $user1, 'license' => $gift_license ), array( 'license_id' => '444001' ) );
 assert_contact( 'CH7', $c1, array( 'PLAN' => 'pro' ), pick( 'Customers — Pro' ) );
 
 echo "\nCH 8 — paid licence expires → PLAN=free; still on Customers — Pro\n";
@@ -498,16 +514,17 @@ fire_ok( 'ch', 'install.installed', array(
 ) );
 assert_absent( 'CH14', $c2 );
 
-echo "\nCH 15 — trial started on the website (user.trial.started, no install yet) → Trial — Active, TRIAL_SOURCE=web\n";
+echo "\nCH 15 — trial started on the website (user.trial.started and license.created, no install yet) → Trial — Active only, TRIAL_SOURCE=web, end = created + days\n";
 $contacts[] = $c3;
 $user3      = array( 'id' => 987656, 'email' => $c3, 'first' => 'Web', 'is_marketing_allowed' => true );
-$web_ch     = array( 'id' => 555001, 'plan_id' => '12279', 'is_trial' => true, 'expiration' => "$trial_end 00:10:00" );
-fire_ok( 'ch', 'user.trial.started', array( 'user' => $user3, 'license' => $web_ch ) );
+$web_ch     = array( 'id' => 555001, 'plan_id' => '12279', 'expiration' => gmdate( 'Y-m-d H:i:s', time() + 30 * $day ) );
+fire_ok( 'ch', 'user.trial.started', array( 'user' => $user3 ), array( 'license_id' => '555001', 'trial_plan_id' => '12279', 'days' => '30' ) );
+fire_ok( 'ch', 'license.created', array( 'user' => $user3, 'license' => $web_ch ), array( 'license_id' => '555001' ) );
 assert_contact(
 	'CH15', $c3,
 	array( 'PRODUCT' => 'ch', 'PLAN' => 'trial', 'TRIAL_SOURCE' => 'web', 'TRIAL_START' => $today, 'TRIAL_END' => $trial_end, 'CH_TRIAL_END' => $trial_end, 'FS_MARKETING' => 'yes', 'SOURCE' => 'freemius', 'FIRSTNAME' => 'Web', 'INSTALL_STATUS' => '(unset)' ),
 	pick( 'Trial — Active' ),
-	pick( 'Free', 'Trial — Win-Back' )
+	pick( 'Free', 'Customers — Pro', 'Trial — Win-Back' )
 );
 
 echo "\nCH 16 — trial expires unconverted → PLAN=free; still on Trial — Active\n";
@@ -526,7 +543,9 @@ $install4ch  = array( 'id' => 111226, 'user_id' => 987657, 'url' => $site4, 'tri
 
 echo "\nWB 1 — Win-Back trial started on the website → Trial — Win-Back, PRODUCT=wb, TRIAL_SOURCE=web; no Customer History list or PLAN\n";
 $contacts[] = $c4;
-fire_ok( 'wb', 'user.trial.started', array( 'user' => $user4, 'license' => array( 'id' => 666001, 'plan_id' => '79774', 'is_trial' => true, 'expiration' => "$wb_end 00:10:00" ) ) );
+// The licence first here, the trial first in CH 15: Freemius sends both in the same second.
+fire_ok( 'wb', 'license.created', array( 'user' => $user4, 'license' => array( 'id' => 666001, 'plan_id' => '79774', 'expiration' => gmdate( 'Y-m-d H:i:s', time() + 30 * $day ) ) ), array( 'license_id' => '666001' ) );
+fire_ok( 'wb', 'user.trial.started', array( 'user' => $user4 ), array( 'license_id' => '666001', 'trial_plan_id' => '79774', 'days' => '30' ) );
 assert_contact(
 	'WB1', $c4,
 	array( 'PRODUCT' => 'wb', 'TRIAL_SOURCE' => 'web', 'TRIAL_START' => $today, 'TRIAL_END' => $wb_end, 'FS_MARKETING' => 'yes', 'FIRSTNAME' => 'Both', 'PLAN' => '(unset)', 'CH_TRIAL_END' => '(unset)' ),
@@ -548,7 +567,7 @@ fire_ok( 'wb', 'install.trial.extended', array( 'user' => $user4, 'install' => $
 assert_contact( 'WB3', $c4, array( 'TRIAL_END' => $wb_extended, 'CH_TRIAL_END' => $ch_end4 ), pick( 'Trial — Win-Back' ) );
 
 echo "\nWB 4 — Win-Back payment → Customers — Win-Back; not Customers — Pro; PLAN (Customer History's) untouched\n";
-$wb_license = array( 'id' => 777001, 'is_trial' => false, 'expiration' => "$next_year 00:10:00" );
+$wb_license = array( 'id' => 777001, 'expiration' => "$next_year 00:10:00" );
 fire_ok( 'wb', 'payment.created', array( 'user' => $user4, 'install' => $install4wb, 'license' => $wb_license ) );
 assert_contact(
 	'WB4', $c4,
@@ -587,7 +606,7 @@ fire_ok( 'wb', 'install.trial.expired', array( 'user' => $user5, 'install' => $i
 assert_contact( 'WB9', $c5, array( 'PLAN' => '(unset)' ), pick( 'Trial — Win-Back' ) );
 
 echo "\nWB 10 — gifted Win-Back licence (license.created) → Customers — Win-Back\n";
-fire_ok( 'wb', 'license.created', array( 'user' => $user5, 'install' => $install5, 'license' => array( 'id' => 777002, 'is_trial' => false, 'expiration' => "$next_year 00:10:00" ) ) );
+fire_ok( 'wb', 'license.created', array( 'user' => $user5, 'license' => array( 'id' => 777002, 'expiration' => "$next_year 00:10:00" ) ), array( 'license_id' => '777002' ) );
 assert_contact( 'WB10', $c5, array( 'PRODUCT' => 'wb', 'PLAN' => '(unset)' ), pick( 'Customers — Win-Back', 'Trial — Win-Back' ), pick( 'Customers — Pro' ) );
 
 echo "\nWB 11 — marketing opt-out from Win-Back → FS_MARKETING=no\n";
