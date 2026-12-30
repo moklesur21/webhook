@@ -237,7 +237,7 @@ $purchase = array(
 	'subscription.created'    => array( 'user' => $user, 'install' => $after, 'subscription' => $sub, 'license' => $paid_lic ),
 	'license.created'         => array( 'user' => $user, 'license' => $paid_lic ),
 	'install.trial.cancelled' => array( 'user' => $user, 'install' => $after ),
-	'payment.created'         => array( 'user' => $user, 'install' => $after, 'license' => $paid_lic ),
+	'payment.created'         => array( 'user' => $user, 'install' => $after ), // No licence object: read in the live body, 29 Dec 2026.
 );
 $bought   = array( 'PLAN' => 'pro', 'TRIAL_START' => $today, 'TRIAL_END' => $end, 'CH_TRIAL_END' => $end, 'TRIAL_SOURCE' => 'plugin' );
 
@@ -246,6 +246,12 @@ foreach ( orders( array_keys( $purchase ) ) as $order ) {
 	fire( 'ch', 'install.trial.started', array( 'user' => $user, 'install' => $install ) );
 	foreach ( $order as $type ) { fire( 'ch', $type, $purchase[ $type ] ); }
 	expect( $bought, array( 5, 6 ) );
+
+	fresh( 'Purchase after a website trial: ' . implode( ', ', $order ) );
+	fire( 'ch', 'user.trial.started', array( 'user' => $user ), $tdata );
+	fire( 'ch', 'license.created', array( 'user' => $user, 'license' => $trial_lic ), array( 'license_id' => '2100001' ) );
+	foreach ( $order as $type ) { fire( 'ch', $type, $purchase[ $type ] ); }
+	expect( array( 'TRIAL_SOURCE' => 'web' ) + $bought, array( 5, 6 ) );
 }
 
 fresh( 'payment.created alone, on an install that still holds a trial end in the future → pro; the end stays' );
@@ -284,7 +290,7 @@ expect( array( 'PLAN' => 'free' ), array( 5, 6 ) );
 
 fresh( 'A Win-Back purchase does not hide the end of a Customer History trial' );
 fire( 'ch', 'install.trial.started', array( 'user' => $user, 'install' => $install ) );
-fire( 'wb', 'payment.created', array( 'user' => $user, 'license' => $paid_lic ) );
+fire( 'wb', 'payment.created', array( 'user' => $user ) );
 fire( 'ch', 'install.trial.expired', array( 'user' => $user, 'install' => $install ) );
 expect( array( 'PLAN' => 'free' ), array( 5, 12 ) );
 
